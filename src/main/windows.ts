@@ -33,25 +33,48 @@ export function createOperatorWindow(): BrowserWindow {
 
 export function createProjectorWindow(displayId?: number): BrowserWindow {
   const displays = screen.getAllDisplays()
-  const target =
-    displays.find((d) => d.id === displayId) ??
-    displays.find((d) => d.id !== screen.getPrimaryDisplay().id) ??
-    screen.getPrimaryDisplay()
+  const primaryId = screen.getPrimaryDisplay().id
+  const secondary = displays.find((d) => d.id !== primaryId)
+  const target = displays.find((d) => d.id === displayId) ?? secondary ?? screen.getPrimaryDisplay()
 
-  const win = new BrowserWindow({
-    x: target.bounds.x,
-    y: target.bounds.y,
-    width: target.bounds.width,
-    height: target.bounds.height,
-    frame: false,
-    fullscreen: true,
-    skipTaskbar: true,
-    backgroundColor: '#000000',
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      sandbox: false
-    }
-  })
+  // On a single-monitor machine (common in dev), a fullscreen borderless
+  // window on the only display would completely cover the operator window.
+  // Fall back to a normal movable/resizable preview window instead, so the
+  // operator stays usable. Real multi-monitor setups keep the intended
+  // fullscreen-on-secondary-display behavior.
+  const singleMonitor = displays.length === 1 && displayId === undefined
+
+  const win = new BrowserWindow(
+    singleMonitor
+      ? {
+          width: 900,
+          height: 560,
+          frame: true,
+          fullscreen: false,
+          skipTaskbar: false,
+          autoHideMenuBar: true,
+          backgroundColor: '#000000',
+          title: 'Scripture Live — Projector preview (no second monitor detected)',
+          webPreferences: {
+            preload: join(__dirname, '../preload/index.js'),
+            sandbox: false
+          }
+        }
+      : {
+          x: target.bounds.x,
+          y: target.bounds.y,
+          width: target.bounds.width,
+          height: target.bounds.height,
+          frame: false,
+          fullscreen: true,
+          skipTaskbar: true,
+          backgroundColor: '#000000',
+          webPreferences: {
+            preload: join(__dirname, '../preload/index.js'),
+            sandbox: false
+          }
+        }
+  )
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     win.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/projector.html`)

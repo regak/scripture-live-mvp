@@ -254,6 +254,21 @@ export class PatternEngine {
       }
     }
 
+    // Bare "chapter verse" as two space-separated digits with no keyword,
+    // e.g. "Acts 1 3" -> chapter 1, verse 3 (common when typing a search box
+    // reference rather than speaking it).
+    const digitPair = cleaned.match(/^\s*(\d+)\s+(\d+)(?:\s*(?:-|to)\s*(\d+))?\b/)
+    if (digitPair) {
+      const [, ch, v, endV] = digitPair
+      return {
+        bookIndex: book.index,
+        bookName: book.name,
+        chapter: parseInt(ch, 10),
+        verse: parseInt(v, 10),
+        endVerse: endV ? parseInt(endV, 10) : undefined
+      }
+    }
+
     // Just "chapter 18" with no verse -- treat verse as 1 (context-carry will
     // pick up later "verse N" segments against this chapter).
     const chapterOnly = cleaned.match(/^\s*chapter\s+(\d+)\b/)

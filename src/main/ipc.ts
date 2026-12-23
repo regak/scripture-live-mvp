@@ -19,7 +19,7 @@ const contextCarry = new ContextCarry()
 
 let projectorWindow: BrowserWindow | null = null
 let activeTranslation = 'kjv'
-const state: ProjectorState = { visible: true, verse: null }
+const state: ProjectorState = { visible: true, verse: null, fontScale: 1, theme: 'dark' }
 
 function toVerseResult(ref: VerseRef, translationCode: string): VerseResult | null {
   const text = store.getVerseText(translationCode, ref)
@@ -44,6 +44,43 @@ function broadcastState(): void {
   })
 }
 
+/** One single-verse step, wrapping across chapter AND book boundaries. Pure, no side effects. */
+function stepOnce(
+  bookIndex: number,
+  chapter: number,
+  verse: number,
+  direction: 'next' | 'prev',
+  translationCode: string
+): { bookIndex: number; chapter: number; verse: number } {
+  const delta = direction === 'next' ? 1 : -1
+  let newVerse = verse + delta
+  let newChapter = chapter
+  let newBookIndex = bookIndex
+  const maxVerse = store.verseCount(translationCode, bookIndex, chapter)
+
+  if (newVerse < 1) {
+    newChapter = chapter - 1
+    if (newChapter < 1) {
+      // Crossed below chapter 1 -- move into the previous book's last chapter
+      // (clamp at the very first book/chapter if there is no previous book).
+      newBookIndex = Math.max(0, bookIndex - 1)
+      newChapter = newBookIndex === bookIndex ? 1 : store.chapterCount(newBookIndex)
+    }
+    newVerse = store.verseCount(translationCode, newBookIndex, newChapter) || 1
+  } else if (newVerse > maxVerse) {
+    const maxChapter = store.chapterCount(bookIndex)
+    newChapter = chapter + 1
+    if (newChapter > maxChapter) {
+      // Crossed past the last chapter -- move into the next book's chapter 1
+      // (clamp at the very last book/chapter if there is no next book).
+      newBookIndex = Math.min(store.books.length - 1, bookIndex + 1)
+      newChapter = newBookIndex === bookIndex ? maxChapter : 1
+    }
+    newVerse = 1
+  }
+  return { bookIndex: newBookIndex, chapter: newChapter, verse: newVerse }
+}
+
 export function registerIpcHandlers(): void {
   ipcMain.handle('bible:listTranslations', () => store.availableTranslations())
 
@@ -53,16 +90,26 @@ export function registerIpcHandlers(): void {
 
   // Reference search: "John 3:16", "Psalm 23", "1 Cor 13:4-7" -- reuses the
   // same pattern engine as live detection, since the grammar is identical.
+  // Returns the WHOLE matched chapter (for autocomplete-style browsing),
+  // with the exact verse/range the user typed flagged via `selected`.
   ipcMain.handle('bible:searchReference', (_e, query: string, translationCode: string) => {
     const matches = engine.detect(query, contextCarry.get())
-    return matches
-      .map((m) =>
-        toVerseResult(
-          { bookIndex: m.bookIndex, bookName: m.bookName, chapter: m.chapter, verse: m.verse, endVerse: m.endVerse },
-          translationCode
-        )
-      )
-      .filter((r): r is VerseResult => r !== null)
+    if (matches.length === 0) return []
+    const m = matches[0]
+    const translation = store.availableTranslations().find((t) => t.code === translationCode)
+    const chapterVerses = store.getChapterVerses(translationCode, m.bookIndex, m.chapter)
+    const selStart = m.verse
+    const selEnd = m.endVerse ?? m.verse
+    return chapterVerses.map((cv) => ({
+      bookIndex: m.bookIndex,
+      bookName: m.bookName,
+      chapter: m.chapter,
+      verse: cv.verse,
+      text: `${cv.verse} ${cv.text}`,
+      translationCode,
+      translationName: translation?.name ?? translationCode,
+      selected: cv.verse >= selStart && cv.verse <= selEnd
+    }))
   })
 
   // Live-detection entry point (Phase 2 will feed this from STT transcript
@@ -83,6 +130,16 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle('bible:resetContextCarry', () => {
     contextCarry.reset()
+  })
+
+  // Local fuzzy "paraphrase" search (token-overlap scoring, no cloud AI).
+  ipcMain.handle('bible:searchPhrase', (_e, query: string, translationCode: string) => {
+    const translation = store.availableTranslations().find((t) => t.code === translationCode)
+    return store.searchPhrase(translationCode, query, 12).map((r) => ({
+      ...r,
+      translationCode,
+      translationName: translation?.name ?? translationCode
+    }))
   })
 
   ipcMain.handle('projector:listDisplays', () => listDisplays())
@@ -138,29 +195,36 @@ export function registerIpcHandlers(): void {
     return activeTranslation
   })
 
-  ipcMain.handle('projector:navigate', (_e, direction: 'next' | 'prev') => {
+  ipcMain.handle('projector:navigate', (_e, direction: 'next' | 'prev', steps = 1) => {
     if (!state.verse) return null
-    const { bookIndex, chapter, verse } = state.verse
-    const delta = direction === 'next' ? 1 : -1
-    let newVerse = verse + delta
-    let newChapter = chapter
-    const maxVerse = store.verseCount(activeTranslation, bookIndex, chapter)
-    if (newVerse < 1) {
-      newChapter = Math.max(1, chapter - 1)
-      newVerse = store.verseCount(activeTranslation, bookIndex, newChapter) || 1
-    } else if (newVerse > maxVerse) {
-      const maxChapter = store.chapterCount(bookIndex)
-      newChapter = Math.min(maxChapter, chapter + 1)
-      newVerse = 1
+    let bookIndex = state.verse.bookIndex
+    let chapter = state.verse.chapter
+    let verse = state.verse.verse
+    const count = Math.max(1, Math.min(50, Math.floor(steps)))
+    for (let i = 0; i < count; i++) {
+      const next = stepOnce(bookIndex, chapter, verse, direction, activeTranslation)
+      bookIndex = next.bookIndex
+      chapter = next.chapter
+      verse = next.verse
     }
-    const result = toVerseResult(
-      { bookIndex, bookName: state.verse.bookName, chapter: newChapter, verse: newVerse },
-      activeTranslation
-    )
+    const bookName = store.books[bookIndex]?.name ?? state.verse.bookName
+    const result = toVerseResult({ bookIndex, bookName, chapter, verse }, activeTranslation)
     state.verse = result
     broadcastState()
     return result
   })
 
   ipcMain.handle('projector:getState', () => state)
+
+  ipcMain.handle('projector:setFontScale', (_e, scale: number) => {
+    state.fontScale = Math.min(2, Math.max(0.5, scale))
+    broadcastState()
+    return state.fontScale
+  })
+
+  ipcMain.handle('projector:setTheme', (_e, theme: 'dark' | 'light') => {
+    state.theme = theme
+    broadcastState()
+    return state.theme
+  })
 }

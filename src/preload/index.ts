@@ -1,13 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import type { VerseRef } from '../main/bible/store'
-import type { ProjectorState } from '../shared/types'
+import type { ProjectorState, PhraseResult } from '../shared/types'
 
 const api = {
   listTranslations: () => ipcRenderer.invoke('bible:listTranslations'),
   listBooks: () => ipcRenderer.invoke('bible:listBooks'),
   searchReference: (query: string, translationCode: string) =>
     ipcRenderer.invoke('bible:searchReference', query, translationCode),
+  searchPhrase: (query: string, translationCode: string): Promise<PhraseResult[]> =>
+    ipcRenderer.invoke('bible:searchPhrase', query, translationCode),
   detectFromTranscript: (text: string, translationCode: string) =>
     ipcRenderer.invoke('bible:detectFromTranscript', text, translationCode),
   resetContextCarry: () => ipcRenderer.invoke('bible:resetContextCarry'),
@@ -20,8 +22,11 @@ const api = {
   toggleBlack: () => ipcRenderer.invoke('projector:toggleBlack'),
   setTranslation: (translationCode: string) =>
     ipcRenderer.invoke('projector:setTranslation', translationCode),
-  navigate: (direction: 'next' | 'prev') => ipcRenderer.invoke('projector:navigate', direction),
+  navigate: (direction: 'next' | 'prev', steps?: number) =>
+    ipcRenderer.invoke('projector:navigate', direction, steps),
   getProjectorState: () => ipcRenderer.invoke('projector:getState'),
+  setFontScale: (scale: number) => ipcRenderer.invoke('projector:setFontScale', scale),
+  setProjectorTheme: (theme: 'dark' | 'light') => ipcRenderer.invoke('projector:setTheme', theme),
 
   onProjectorState: (callback: (state: ProjectorState) => void): (() => void) => {
     const listener = (_e: Electron.IpcRendererEvent, state: ProjectorState): void => callback(state)

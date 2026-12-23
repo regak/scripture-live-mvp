@@ -1,9 +1,22 @@
-import { useEffect, useState } from 'react'
-import type { TranslationInfo, VerseResult, DisplayInfo } from '../../shared/types'
+import { useEffect, useRef, useState } from 'react'
+import type { TranslationInfo, VerseResult, PhraseResult, DisplayInfo } from '../../shared/types'
 import './operator.css'
+
+const SHORTCUTS: { label: string; query: string }[] = [
+  { label: 'John 3:16', query: 'john 3:16' },
+  { label: 'Psalm 23', query: 'psalm 23' },
+  { label: 'Romans 8:28', query: 'romans 8:28' },
+  { label: '1 Cor 13:4-7', query: '1 corinthians 13:4-7' }
+]
+
+const PINNED_STORAGE_KEY = 'scripture-live-pinned'
 
 function refLabel(v: VerseResult): string {
   return v.endVerse ? `${v.bookName} ${v.chapter}:${v.verse}-${v.endVerse}` : `${v.bookName} ${v.chapter}:${v.verse}`
+}
+
+function refKey(v: VerseResult): string {
+  return `${v.translationCode}:${v.bookIndex}:${v.chapter}:${v.verse}:${v.endVerse ?? ''}`
 }
 
 function App(): React.JSX.Element {
@@ -17,6 +30,14 @@ function App(): React.JSX.Element {
   const [projectorOpen, setProjectorOpen] = useState(false)
   const [live, setLive] = useState<VerseResult | null>(null)
   const [black, setBlack] = useState(false)
+  const [fontScale, setFontScale] = useState(1)
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark')
+
+  const [pinned, setPinned] = useState<VerseResult[]>([])
+  const [phraseQuery, setPhraseQuery] = useState('')
+  const [phraseResults, setPhraseResults] = useState<PhraseResult[]>([])
+  const phraseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const refListRef = useRef<HTMLUListElement | null>(null)
 
   useEffect(() => {
     window.api.listTranslations().then(setTranslations)
@@ -24,13 +45,45 @@ function App(): React.JSX.Element {
     window.api.getProjectorState().then((s) => {
       setLive(s.verse)
       setBlack(!s.visible)
+      setFontScale(s.fontScale ?? 1)
+      setTheme(s.theme ?? 'dark')
     })
     const unsub = window.api.onOperatorProjectorState((s) => {
       setLive(s.verse)
       setBlack(!s.visible)
+      setFontScale(s.fontScale ?? 1)
+      setTheme(s.theme ?? 'dark')
     })
+    try {
+      const saved = localStorage.getItem(PINNED_STORAGE_KEY)
+      if (saved) setPinned(JSON.parse(saved))
+    } catch {
+      // ignore corrupt storage
+    }
+    // Auto-open the projector on launch (prefers the secondary monitor, see
+    // createProjectorWindow) so displaying a verse works immediately instead
+    // of requiring the operator to manually pick a display first.
+    window.api.openProjector().then(() => setProjectorOpen(true))
     return unsub
   }, [])
+
+  useEffect(() => {
+    localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(pinned))
+  }, [pinned])
+
+  useEffect(() => {
+    const container = refListRef.current
+    const el = container?.querySelector('.ref-row.selected') as HTMLElement | null
+    // Scroll only the dropdown's own scrollbar. offsetTop is measured from
+    // the nearest *positioned* ancestor, which climbs right past this <ul>
+    // (nothing above it has position:relative), so it overshoots badly.
+    // getBoundingClientRect() gives the row's position relative to the
+    // dropdown's current viewport regardless of the offsetParent chain.
+    if (container && el) {
+      const delta = el.getBoundingClientRect().top - container.getBoundingClientRect().top
+      container.scrollTop += delta
+    }
+  }, [results])
 
   async function runSearch(q: string): Promise<void> {
     setQuery(q)
@@ -40,6 +93,19 @@ function App(): React.JSX.Element {
     }
     const r = await window.api.searchReference(q, translation)
     setResults(r)
+  }
+
+  function runPhraseSearch(q: string): void {
+    setPhraseQuery(q)
+    if (phraseTimer.current) clearTimeout(phraseTimer.current)
+    if (q.trim().length < 4) {
+      setPhraseResults([])
+      return
+    }
+    phraseTimer.current = setTimeout(async () => {
+      const r = await window.api.searchPhrase(q, translation)
+      setPhraseResults(r)
+    }, 250)
   }
 
   async function runDetect(): Promise<void> {
@@ -54,9 +120,40 @@ function App(): React.JSX.Element {
     )
   }
 
+  function displayTopMatch(): void {
+    const target = results.find((r) => r.selected) ?? results[0]
+    if (target) display(target)
+  }
+
+  function togglePin(v: VerseResult): void {
+    const key = refKey(v)
+    setPinned((prev) => {
+      const exists = prev.some((p) => refKey(p) === key)
+      if (exists) return prev.filter((p) => refKey(p) !== key)
+      return [...prev, v]
+    })
+  }
+
+  function isPinned(v: VerseResult): boolean {
+    const key = refKey(v)
+    return pinned.some((p) => refKey(p) === key)
+  }
+
   async function openProjector(displayId?: number): Promise<void> {
     await window.api.openProjector(displayId)
     setProjectorOpen(true)
+  }
+
+  function adjustFont(delta: number): void {
+    window.api.setFontScale(Math.min(2, Math.max(0.5, fontScale + delta)))
+  }
+
+  function jumpVerses(count: number): void {
+    window.api.navigate(count >= 0 ? 'next' : 'prev', Math.abs(count))
+  }
+
+  function changeTheme(t: 'dark' | 'light'): void {
+    window.api.setProjectorTheme(t)
   }
 
   return (
@@ -91,11 +188,55 @@ function App(): React.JSX.Element {
             placeholder='e.g. "John 3:16", "Romans 8:28-30"'
             value={query}
             onChange={(e) => runSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') displayTopMatch()
+            }}
           />
+          <div className="shortcuts">
+            {SHORTCUTS.map((s) => (
+              <button key={s.label} className="chip" onClick={() => runSearch(s.query)}>
+                {s.label}
+              </button>
+            ))}
+          </div>
+          {results.length > 0 && (
+            <ul className="ref-dropdown" ref={refListRef}>
+              {results.map((r, i) => (
+                <li
+                  key={i}
+                  className={`ref-row ${r.selected ? 'selected' : ''}`}
+                  onClick={() => display(r)}
+                >
+                  <button
+                    className={`pin-btn ${isPinned(r) ? 'pinned' : ''}`}
+                    title={isPinned(r) ? 'Unpin' : 'Pin'}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      togglePin(r)
+                    }}
+                  >
+                    {isPinned(r) ? '★' : '☆'}
+                  </button>
+                  <div className="ref-row-body">
+                    <span className="ref-row-label">{refLabel(r)}</span>
+                    <span className="ref-row-text">{r.text}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <h2 className="section-gap">Pinned scriptures ({pinned.length})</h2>
+          {pinned.length === 0 && <p className="hint">Pin verses from search results to keep them within reach.</p>}
           <ul className="results">
-            {results.map((r, i) => (
+            {pinned.map((r, i) => (
               <li key={i}>
-                <div className="ref">{refLabel(r)}</div>
+                <div className="result-head">
+                  <div className="ref">{refLabel(r)}</div>
+                  <button className="pin-btn pinned" title="Unpin" onClick={() => togglePin(r)}>
+                    ★
+                  </button>
+                </div>
                 <div className="verse-text">{r.text}</div>
                 <button onClick={() => display(r)}>Display</button>
               </li>
@@ -121,6 +262,36 @@ function App(): React.JSX.Element {
               </li>
             ))}
           </ul>
+
+          <h2 className="section-gap">Phrase search (local fuzzy match, no cloud AI)</h2>
+          <input
+            placeholder="e.g. was the word with God — at least 4 characters"
+            value={phraseQuery}
+            onChange={(e) => runPhraseSearch(e.target.value)}
+          />
+          {phraseQuery.trim().length > 0 && phraseQuery.trim().length < 4 && (
+            <p className="hint">Type a few more characters…</p>
+          )}
+          {phraseResults.length > 0 && <p className="hint">{phraseResults.length} candidates</p>}
+          <ul className="results">
+            {phraseResults.map((r, i) => (
+              <li key={i}>
+                <div className="result-head">
+                  <div className="ref">{refLabel(r)}</div>
+                  <span className="score-badge">{r.score}%</span>
+                  <button
+                    className={`pin-btn ${isPinned(r) ? 'pinned' : ''}`}
+                    title={isPinned(r) ? 'Unpin' : 'Pin'}
+                    onClick={() => togglePin(r)}
+                  >
+                    {isPinned(r) ? '★' : '☆'}
+                  </button>
+                </div>
+                <div className="verse-text">{r.text}</div>
+                <button onClick={() => display(r)}>Display</button>
+              </li>
+            ))}
+          </ul>
         </section>
 
         <section className="col">
@@ -136,23 +307,77 @@ function App(): React.JSX.Element {
             </div>
           )}
           {projectorOpen && (
-            <div className="projector-controls">
-              <div className="now-live">
+            <div className="projector-panel">
+              <div className="projector-topbar">
+                <label className="topbar-field">
+                  <span>Theme</span>
+                  <select value={theme} onChange={(e) => changeTheme(e.target.value as 'dark' | 'light')}>
+                    <option value="dark">Classic Dark</option>
+                    <option value="light">Minimal Light</option>
+                  </select>
+                </label>
+                <label className="topbar-field">
+                  <span>Translation</span>
+                  <select
+                    value={translation}
+                    onChange={(e) => {
+                      setTranslation(e.target.value)
+                      window.api.setTranslation(e.target.value)
+                    }}
+                  >
+                    {translations.map((t) => (
+                      <option key={t.code} value={t.code}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  className={`black-toggle ${black ? 'active' : ''}`}
+                  onClick={() => window.api.toggleBlack()}
+                >
+                  <span className="black-swatch" />
+                  {black ? 'Show' : 'Black'}
+                </button>
+                <label className="topbar-field">
+                  <span>Font size</span>
+                  <span className="font-controls">
+                    <button onClick={() => adjustFont(-0.05)}>A-</button>
+                    <span className="font-pct">{Math.round(fontScale * 100)}%</span>
+                    <button onClick={() => adjustFont(0.05)}>A+</button>
+                  </span>
+                </label>
+              </div>
+
+              <div className="projector-card">
                 {live ? (
                   <>
-                    <div className="ref">{refLabel(live)}</div>
-                    <div className="verse-text">{live.text}</div>
+                    <div className="projector-card-head">
+                      <span className="projector-card-ref">{refLabel(live)}</span>
+                      <span className="projector-card-translation">{live.translationCode.toUpperCase()}</span>
+                    </div>
+                    <div className="projector-card-text" style={{ fontSize: `${19 * fontScale}px` }}>
+                      {live.text.replace(/^\d+\s/, '')}
+                    </div>
                   </>
                 ) : (
-                  <em>Nothing live</em>
+                  <em className="projector-card-empty">Nothing live</em>
                 )}
               </div>
-              <div className="nav-buttons">
-                <button onClick={() => window.api.navigate('prev')}>◀ Prev verse</button>
-                <button onClick={() => window.api.navigate('next')}>Next verse ▶</button>
-                <button onClick={() => window.api.toggleBlack()}>
-                  {black ? 'Show' : 'Black screen'}
+
+              <div className="projector-navrow">
+                <button className="step-btn" onClick={() => jumpVerses(-5)} title="Back 5 verses">
+                  -5
                 </button>
+                <button onClick={() => window.api.navigate('prev')}>◀ Prev</button>
+                <span className="navrow-ref">{live ? refLabel(live) : '—'}</span>
+                <button onClick={() => window.api.navigate('next')}>Next ▶</button>
+                <button className="step-btn" onClick={() => jumpVerses(5)} title="Forward 5 verses">
+                  +5
+                </button>
+              </div>
+
+              <div className="projector-footer">
                 <button onClick={() => window.api.closeProjector()}>Close projector</button>
               </div>
             </div>
