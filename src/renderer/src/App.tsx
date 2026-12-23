@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { TranslationInfo, VerseResult, PhraseResult, DisplayInfo } from '../../shared/types'
+import { MicCapture } from './mic-capture'
 import './operator.css'
 
 const SHORTCUTS: { label: string; query: string }[] = [
@@ -39,6 +40,17 @@ function App(): React.JSX.Element {
   const phraseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refListRef = useRef<HTMLUListElement | null>(null)
 
+  const [sttStatus, setSttStatus] = useState<'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed'>('idle')
+  const [sttInterim, setSttInterim] = useState('')
+  const [sttError, setSttError] = useState<string | null>(null)
+  const [sttListening, setSttListening] = useState(false)
+  const [micLevel, setMicLevel] = useState(0)
+  const [pendingDetections, setPendingDetections] = useState<VerseResult[]>([])
+  const [hasApiKey, setHasApiKey] = useState(false)
+  const [sttModel, setSttModelState] = useState('gemini-transcribe-live-1')
+  const [apiKeyInput, setApiKeyInput] = useState('')
+  const micRef = useRef<MicCapture | null>(null)
+
   useEffect(() => {
     window.api.listTranslations().then(setTranslations)
     window.api.listDisplays().then(setDisplays)
@@ -65,6 +77,29 @@ function App(): React.JSX.Element {
     // of requiring the operator to manually pick a display first.
     window.api.openProjector().then(() => setProjectorOpen(true))
     return unsub
+  }, [])
+
+  useEffect(() => {
+    window.api.getSettingsStatus().then((s) => {
+      setHasApiKey(s.hasApiKey)
+      setSttModelState(s.sttModel)
+    })
+    const unsubStatus = window.api.onSttStatus((status) => {
+      setSttStatus(status as typeof sttStatus)
+    })
+    const unsubInterim = window.api.onSttInterim((text) => setSttInterim(text))
+    const unsubFinal = window.api.onSttFinal(() => setSttInterim(''))
+    const unsubDetected = window.api.onSttDetected((results) => {
+      setPendingDetections((prev) => [...prev, ...results])
+    })
+    const unsubError = window.api.onSttError((message) => setSttError(message))
+    return () => {
+      unsubStatus()
+      unsubInterim()
+      unsubFinal()
+      unsubDetected()
+      unsubError()
+    }
   }, [])
 
   useEffect(() => {
@@ -137,6 +172,50 @@ function App(): React.JSX.Element {
   function isPinned(v: VerseResult): boolean {
     const key = refKey(v)
     return pinned.some((p) => refKey(p) === key)
+  }
+
+  async function toggleListening(): Promise<void> {
+    if (sttListening) {
+      micRef.current?.stop()
+      micRef.current = null
+      await window.api.sttStop()
+      setSttListening(false)
+      setSttInterim('')
+      return
+    }
+    setSttError(null)
+    const result = await window.api.sttStart()
+    if (!result.ok) return
+    const mic = new MicCapture()
+    micRef.current = mic
+    try {
+      await mic.start((rms) => setMicLevel(rms))
+      setSttListening(true)
+    } catch (err) {
+      setSttError(err instanceof Error ? err.message : 'Microphone access failed.')
+      await window.api.sttStop()
+    }
+  }
+
+  async function saveApiKey(): Promise<void> {
+    if (!apiKeyInput.trim()) return
+    const status = await window.api.setApiKey(apiKeyInput.trim())
+    setHasApiKey(status.hasApiKey)
+    setApiKeyInput('')
+  }
+
+  async function saveSttModel(model: string): Promise<void> {
+    setSttModelState(model)
+    await window.api.setSttModel(model)
+  }
+
+  function approveDetection(v: VerseResult, index: number): void {
+    display(v)
+    setPendingDetections((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  function dismissDetection(index: number): void {
+    setPendingDetections((prev) => prev.filter((_, i) => i !== index))
   }
 
   async function openProjector(displayId?: number): Promise<void> {
@@ -245,9 +324,66 @@ function App(): React.JSX.Element {
         </section>
 
         <section className="col">
-          <h2>Live transcript (manual test input — Phase 2 wires real STT here)</h2>
+          <h2>Live speech-to-text (Gemini)</h2>
+          <div className="stt-panel">
+            <div className="stt-status-row">
+              <span className={`stt-status-dot ${sttListening ? 'live' : ''}`} />
+              <span className="stt-status-label">
+                {sttListening
+                  ? sttStatus === 'reconnecting'
+                    ? 'Reconnecting…'
+                    : 'Listening…'
+                  : 'Stopped'}
+              </span>
+              <button onClick={toggleListening} disabled={!hasApiKey && !sttListening}>
+                {sttListening ? 'Stop listening' : 'Start listening'}
+              </button>
+              {sttListening && (
+                <span className="mic-meter">
+                  <span className="mic-meter-fill" style={{ width: `${Math.min(100, micLevel * 400)}%` }} />
+                </span>
+              )}
+            </div>
+            {!hasApiKey && <p className="hint">No Gemini API key configured yet (see Settings below).</p>}
+            {sttError && <p className="hint stt-error">{sttError}</p>}
+            {sttInterim && <p className="stt-interim">{sttInterim}</p>}
+
+            {pendingDetections.length > 0 && (
+              <>
+                <h2 className="section-gap">Pending detections ({pendingDetections.length})</h2>
+                <ul className="results">
+                  {pendingDetections.map((r, i) => (
+                    <li key={i}>
+                      <div className="ref">{refLabel(r)}</div>
+                      <div className="verse-text">{r.text}</div>
+                      <button onClick={() => approveDetection(r, i)}>Approve &amp; display</button>
+                      <button onClick={() => dismissDetection(i)}>Dismiss</button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            <h2 className="section-gap">Settings</h2>
+            <label className="topbar-field">
+              <span>Gemini API key {hasApiKey ? '(configured)' : '(not set)'}</span>
+              <input
+                type="password"
+                placeholder="Paste API key to save it"
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+              />
+            </label>
+            <button onClick={saveApiKey}>Save key</button>
+            <label className="topbar-field">
+              <span>STT model</span>
+              <input value={sttModel} onChange={(e) => saveSttModel(e.target.value)} />
+            </label>
+          </div>
+
+          <h2 className="section-gap">Manual transcript test</h2>
           <textarea
-            rows={4}
+            rows={3}
             placeholder="Type or paste a sermon sentence to test detection..."
             value={transcript}
             onChange={(e) => setTranscript(e.target.value)}

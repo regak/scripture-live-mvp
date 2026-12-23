@@ -5,6 +5,8 @@ import { BibleStore, VerseRef } from './bible/store'
 import { PatternEngine } from './bible/pattern-engine'
 import { ContextCarry } from './bible/context-carry'
 import { createProjectorWindow, listDisplays } from './windows'
+import { loadSettings, saveSettings, settingsStatus } from './settings'
+import { GeminiLiveClient, type SttStatus } from './stt/gemini-live-client'
 import type { ProjectorState, VerseResult } from '../shared/types'
 
 // Resources are copied next to the app at build time (electron-builder
@@ -20,6 +22,7 @@ const contextCarry = new ContextCarry()
 let projectorWindow: BrowserWindow | null = null
 let activeTranslation = 'kjv'
 const state: ProjectorState = { visible: true, verse: null, fontScale: 1, theme: 'dark' }
+let sttClient: GeminiLiveClient | null = null
 
 function toVerseResult(ref: VerseRef, translationCode: string): VerseResult | null {
   const text = store.getVerseText(translationCode, ref)
@@ -37,10 +40,32 @@ function toVerseResult(ref: VerseRef, translationCode: string): VerseResult | nu
   }
 }
 
+/** Shared by the manual transcript test box and the live-STT final-segment feed. */
+function detectReferences(text: string, translationCode: string): VerseResult[] {
+  const matches = engine.detect(text, contextCarry.get())
+  const results = matches
+    .map((m) =>
+      toVerseResult(
+        { bookIndex: m.bookIndex, bookName: m.bookName, chapter: m.chapter, verse: m.verse, endVerse: m.endVerse },
+        translationCode
+      )
+    )
+    .filter((r): r is VerseResult => r !== null)
+  if (matches[0]) contextCarry.set(matches[0].bookIndex, matches[0].chapter)
+  return results
+}
+
 function broadcastState(): void {
   projectorWindow?.webContents.send('projector:state', state)
   BrowserWindow.getAllWindows().forEach((w) => {
     if (w !== projectorWindow) w.webContents.send('operator:projector-state', state)
+  })
+}
+
+/** Send an event to every operator window (i.e. every window that isn't the projector). */
+function broadcastToOperators(channel: string, payload: unknown): void {
+  BrowserWindow.getAllWindows().forEach((w) => {
+    if (w !== projectorWindow) w.webContents.send(channel, payload)
   })
 }
 
@@ -112,21 +137,10 @@ export function registerIpcHandlers(): void {
     }))
   })
 
-  // Live-detection entry point (Phase 2 will feed this from STT transcript
-  // segments; for now the operator can paste/type a transcript line to test).
-  ipcMain.handle('bible:detectFromTranscript', (_e, text: string, translationCode: string) => {
-    const matches = engine.detect(text, contextCarry.get())
-    const results = matches
-      .map((m) =>
-        toVerseResult(
-          { bookIndex: m.bookIndex, bookName: m.bookName, chapter: m.chapter, verse: m.verse, endVerse: m.endVerse },
-          translationCode
-        )
-      )
-      .filter((r): r is VerseResult => r !== null)
-    if (matches[0]) contextCarry.set(matches[0].bookIndex, matches[0].chapter)
-    return results
-  })
+  // Live-detection entry point (also used by the live-STT final-segment feed).
+  ipcMain.handle('bible:detectFromTranscript', (_e, text: string, translationCode: string) =>
+    detectReferences(text, translationCode)
+  )
 
   ipcMain.handle('bible:resetContextCarry', () => {
     contextCarry.reset()
@@ -226,5 +240,51 @@ export function registerIpcHandlers(): void {
     state.theme = theme
     broadcastState()
     return state.theme
+  })
+
+  // --- Settings (STT API key etc). The raw key is never sent to the renderer. ---
+  ipcMain.handle('settings:status', () => settingsStatus())
+
+  ipcMain.handle('settings:setApiKey', (_e, apiKey: string) => {
+    saveSettings({ geminiApiKey: apiKey })
+    return settingsStatus()
+  })
+
+  ipcMain.handle('settings:setSttModel', (_e, sttModel: string) => {
+    saveSettings({ sttModel })
+    return settingsStatus()
+  })
+
+  // --- Live STT (Gemini Live, gemini-transcribe-live-1). Runs entirely in
+  // main; the renderer only ever sends audio chunks and receives transcript
+  // text + detected-candidate events, never the API key. ---
+  ipcMain.handle('stt:start', () => {
+    const settings = loadSettings()
+    if (!settings.geminiApiKey) {
+      broadcastToOperators('stt:error', 'No Gemini API key configured in Settings.')
+      return { ok: false }
+    }
+    sttClient?.stop()
+    sttClient = new GeminiLiveClient(settings.geminiApiKey, settings.sttModel)
+    sttClient.on('status', (status: SttStatus) => broadcastToOperators('stt:status', status))
+    sttClient.on('interim', (text: string) => broadcastToOperators('stt:interim', text))
+    sttClient.on('error', (message: string) => broadcastToOperators('stt:error', message))
+    sttClient.on('final', (text: string) => {
+      broadcastToOperators('stt:final', text)
+      const detected = detectReferences(text, activeTranslation)
+      if (detected.length > 0) broadcastToOperators('stt:detected', detected)
+    })
+    sttClient.start()
+    return { ok: true }
+  })
+
+  ipcMain.handle('stt:stop', () => {
+    sttClient?.stop()
+    sttClient = null
+    broadcastToOperators('stt:status', 'closed' satisfies SttStatus)
+  })
+
+  ipcMain.handle('stt:audioChunk', (_e, base64Pcm: string, sampleRate: number) => {
+    sttClient?.sendAudio(base64Pcm, sampleRate)
   })
 }
